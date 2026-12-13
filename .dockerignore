@@ -1,5 +1,10 @@
-.git
-.env
-config.xml
-state/
-logs/
+# Only send build inputs. Operator assets and signing files stay on the host.
+**
+!go.mod
+!go.sum
+!main.go
+!qr2/**/*.go
+!vendor/
+!config.template.xml
+!entrypoint.sh
+!motd.txt
