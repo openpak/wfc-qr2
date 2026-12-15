@@ -26,6 +26,7 @@ type LoginInfo struct {
 	// Unlinked: a Wii on the DNS-exploit path not linked to an OpenPak account (link-first).
 	// It is sent the exploit and nothing else, and never listed or matched.
 	Unlinked bool
+	NATClass string
 	session  *Session
 }
 

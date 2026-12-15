@@ -105,7 +105,7 @@ func RegisterInternal(mux *http.ServeMux) {
 		out := wfcapi.QR2Response{}
 		op := r.PathValue("op")
 		switch op {
-		case "search-id", "status", "tell-address", "reservation-allowed", "reservation-ok", "user", "selection", "device-authenticated":
+		case "search-id", "status", "tell-address", "reservation-allowed", "reservation-ok", "user", "selection", "device-authenticated", "is-group-host":
 			mutex.Lock()
 			l := logins[in.ProfileID]
 			valid := l != nil && l.Generation == in.Generation && l.RemoteUntil > time.Now().UnixNano()
@@ -173,7 +173,11 @@ func RegisterInternal(mux *http.ServeMux) {
 			}
 			SendClientMessage(in.SenderIP, in.SearchID, in.Packet)
 		case "natneg-report":
-			ProcessNATNEGReport(in.Result, in.IP1, in.IP2)
+			ProcessNATNEGReportWithNAT(in.Result, in.IP1, in.IP2, in.NATClass1, in.NATClass2)
+		case "nat-class":
+			ReportNATClass(in.IP1, in.NATClass1)
+		case "is-group-host":
+			out.Accepted = IsGroupHost(in.ProfileID, in.DestProfileID)
 		default:
 			http.NotFound(w, r)
 			return

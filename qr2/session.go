@@ -40,6 +40,7 @@ type Session struct {
 	messageAckWaker *sleep.Waker
 	groupPointer    *Group
 	GroupName       string
+	NATClass        string
 }
 
 var (
@@ -213,14 +214,21 @@ func (session *Session) setProfileID(moduleName string, newPID string, gpcmIP st
 	var loginInfo *LoginInfo
 	var ok bool
 	if loginInfo, ok = logins[uint32(profileID)]; ok {
-		gpPublicIP = strings.Split(loginInfo.GPPublicIP, ":")[0]
+		gpPublicIP = hostOnly(loginInfo.GPPublicIP)
 	} else {
 		logging.Error(moduleName, "Provided dwc_pid is not logged in:", aurora.Cyan(newPID))
 		return false
 	}
 
-	// TODO: Some kind of authentication
-	if gpcmIP != "" && gpcmIP != gpPublicIP {
+	sessionIP := ""
+	if session.Addr.IP != nil {
+		sessionIP = session.Addr.IP.String()
+	}
+	if !sameIP(sessionIP, gpPublicIP) {
+		logging.Error(moduleName, "UDP public IP mismatch: QR2:", aurora.Cyan(sessionIP), "GP:", aurora.Cyan(gpPublicIP))
+		return false
+	}
+	if gpcmIP != "" && !sameIP(gpcmIP, gpPublicIP) {
 		logging.Error(moduleName, "TCP public IP mismatch: SB:", aurora.Cyan(gpcmIP), "GP:", aurora.Cyan(gpPublicIP))
 		return false
 	}
@@ -253,10 +261,53 @@ func (session *Session) setProfileID(moduleName string, newPID string, gpcmIP st
 	session.Data["+gppublicip"], _ = common.IPFormatToString(gpPublicIP)
 	session.Data["+fcgameid"] = loginInfo.FriendKeyGame
 
+	mergedNAT := common.MergeNATClass(loginInfo.NATClass, session.NATClass)
+	if mergedNAT != common.NATClassUnknown {
+		session.NATClass = mergedNAT
+		loginInfo.NATClass = mergedNAT
+		session.Data["+natclass"] = mergedNAT
+	}
+
 	session.Data["dwc_pid"] = newPID
 	logging.Notice(moduleName, "Opened session with PID", aurora.Cyan(newPID))
 
 	return true
+}
+
+func hostOnly(addr string) string {
+	if addr == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return strings.Trim(addr, "[]")
+}
+
+func sameIP(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ipA := net.ParseIP(a)
+	ipB := net.ParseIP(b)
+	if ipA != nil && ipB != nil {
+		return ipA.Equal(ipB)
+	}
+	return a == b
+}
+
+func sessionNATClass(s *Session) string {
+	if s == nil {
+		return common.NATClassUnknown
+	}
+	c := common.NormalizeNATClass(s.NATClass)
+	if s.login != nil {
+		c = common.MergeNATClass(c, s.login.NATClass)
+	}
+	if s.Data != nil {
+		c = common.MergeNATClass(c, s.Data["+natclass"])
+	}
+	return c
 }
 
 func makeLookupAddr(addr string) uint64 {

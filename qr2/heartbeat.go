@@ -12,6 +12,10 @@ import (
 )
 
 func heartbeat(moduleName string, conn net.PacketConn, addr net.UDPAddr, buffer []byte) {
+	if len(buffer) < 5 {
+		logging.Error(moduleName, "Heartbeat packet too short")
+		return
+	}
 	sessionId := binary.BigEndian.Uint32(buffer[1:5])
 	values := strings.Split(string(buffer[5:]), "\u0000")
 
@@ -102,9 +106,12 @@ func heartbeat(moduleName string, conn net.PacketConn, addr net.UDPAddr, buffer 
 
 		mutex.Lock()
 		sessionPtr, sessionExists := sessions[lookupAddr]
-		if !sessionExists {
+		if !sessionExists || sessionPtr == nil {
+			mutex.Unlock()
 			logging.Error(moduleName, "Session not found")
-		} else if sessionPtr.login == nil {
+			return
+		}
+		if sessionPtr.login == nil {
 			profileId := unknowns[0]
 			logging.Info(moduleName, "Attempting to use unknown as profile ID", aurora.Cyan(profileId))
 			sessionPtr.setProfileID(moduleName, profileId, "")

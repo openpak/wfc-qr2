@@ -1,6 +1,7 @@
 package qr2
 
 import (
+	"crypto/subtle"
 	"encoding/binary"
 	"net"
 	"openpak/wfc-common/common"
@@ -116,7 +117,7 @@ func StartServer(reload bool) {
 
 			waitGroup.Add(1)
 
-			go handleConnection(conn, *addr.(*net.UDPAddr), buf)
+			go handleConnection(conn, *addr.(*net.UDPAddr), buf[:n])
 		}
 	}()
 }
@@ -155,6 +156,10 @@ func Shutdown() {
 func handleConnection(conn net.PacketConn, addr net.UDPAddr, buffer []byte) {
 	defer waitGroup.Done()
 
+	if len(buffer) < 1 {
+		return
+	}
+
 	packetType := buffer[0]
 	moduleName := "QR2:" + addr.String()
 
@@ -162,7 +167,15 @@ func handleConnection(conn net.PacketConn, addr net.UDPAddr, buffer []byte) {
 	defer func() { httplog.Command("qr2", packetName(packetType), result, start) }()
 
 	var session *Session
+	var incomingSessionID uint32
 	if packetType != HeartbeatRequest && packetType != AvailableRequest {
+		if len(buffer) < 5 {
+			result = "short"
+			logging.Error(moduleName, "Packet too short")
+			return
+		}
+		incomingSessionID = binary.BigEndian.Uint32(buffer[1:5])
+
 		mutex.Lock()
 
 		var ok bool
@@ -174,7 +187,9 @@ func handleConnection(conn net.PacketConn, addr net.UDPAddr, buffer []byte) {
 			return
 		}
 
-		session.SessionID = binary.BigEndian.Uint32(buffer[1:5])
+		if packetType != ChallengeRequest {
+			session.SessionID = incomingSessionID
+		}
 
 		mutex.Unlock()
 	}
@@ -187,14 +202,16 @@ func handleConnection(conn net.PacketConn, addr net.UDPAddr, buffer []byte) {
 		logging.Info(moduleName, "Command:", aurora.Yellow("CHALLENGE"))
 
 		mutex.Lock()
-		if session.Challenge != "" {
-			// TODO: Verify the challenge
+		if session.Challenge != "" && incomingSessionID == session.SessionID && validateChallengeResponse(session, buffer[5:]) {
 			session.Authenticated = true
+			sid := session.SessionID
 			mutex.Unlock()
 
-			_, _ = conn.WriteTo(createResponseHeader(ClientRegisteredReply, session.SessionID), &addr)
+			_, _ = conn.WriteTo(createResponseHeader(ClientRegisteredReply, sid), &addr)
 		} else {
 			mutex.Unlock()
+			result = "invalid_challenge"
+			logging.Error(moduleName, "Challenge validation failed")
 		}
 
 	case EchoRequest:
@@ -219,19 +236,26 @@ func handleConnection(conn net.PacketConn, addr net.UDPAddr, buffer []byte) {
 
 		// In case ClientExploitReply is lost, this can be checked as well
 		// This would be sent either after the payload is downloaded, or the client is already patched
+		mutex.Lock()
 		session.ExploitReceived = true
 		if login := session.login; login != nil {
 			login.NeedsExploit = false
 		}
+		waker := session.messageAckWaker
+		mutex.Unlock()
 
-		session.messageAckWaker.Assert()
+		if waker != nil {
+			waker.Assert()
+		}
 		return
 
 	case KeepAliveRequest:
 		// logging.Info(moduleName, "Command:", aurora.Yellow("KEEPALIVE"))
 		_, _ = conn.WriteTo(createResponseHeader(KeepAliveRequest, 0), &addr)
 
+		mutex.Lock()
 		session.LastKeepAlive = time.Now().UTC().Unix()
+		mutex.Unlock()
 		return
 
 	case AvailableRequest:
@@ -245,16 +269,64 @@ func handleConnection(conn net.PacketConn, addr net.UDPAddr, buffer []byte) {
 	case ClientExploitReply:
 		logging.Info(moduleName, "Command:", aurora.Yellow("CLIENT_EXPLOIT_ACK"))
 
+		mutex.Lock()
 		session.ExploitReceived = true
 		if login := session.login; login != nil {
 			login.NeedsExploit = false
 		}
+		mutex.Unlock()
 
 	default:
 		result = "unknown"
 		logging.Error(moduleName, "Unknown command:", aurora.Yellow(buffer[0]))
 		return
 	}
+}
+
+func extractChallengeResponse(payload []byte) string {
+	for i, b := range payload {
+		if b == 0 {
+			return string(payload[:i])
+		}
+	}
+	return string(payload)
+}
+
+// validateChallengeResponse checks a QR2 ChallengeRequest response against the session's
+// issued challenge. When the game's secret key is loaded, it verifies the GameSpy gsseckey
+// output; otherwise it still requires a non-empty printable response distinct from the raw challenge.
+// Expects the global mutex to already be locked.
+func validateChallengeResponse(session *Session, payload []byte) bool {
+	resp := extractChallengeResponse(payload)
+	if len(resp) < 6 || resp == session.Challenge {
+		return false
+	}
+	for i := 0; i < len(resp); i++ {
+		if resp[i] < 0x21 || resp[i] > 0x7e {
+			return false
+		}
+	}
+
+	gameInfo := common.LookupLoadedGameInfoByName(session.Data["gamename"])
+	if gameInfo == nil || gameInfo.SecretKey == "" {
+		return true
+	}
+
+	trunc, padded := common.QR2ChallengeResponse(session.Challenge, gameInfo.SecretKey)
+	if trunc == "" {
+		return false
+	}
+	respBytes := []byte(resp)
+	if subtle.ConstantTimeCompare(respBytes, []byte(trunc)) == 1 {
+		return true
+	}
+	if padded != trunc && subtle.ConstantTimeCompare(respBytes, []byte(padded)) == 1 {
+		return true
+	}
+	if len(trunc) >= 8 && subtle.ConstantTimeCompare(respBytes, []byte(trunc[:8])) == 1 {
+		return true
+	}
+	return false
 }
 
 func createResponseHeader(command byte, sessionId uint32) []byte {

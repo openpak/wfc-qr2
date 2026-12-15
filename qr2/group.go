@@ -96,6 +96,9 @@ func processResvOK(moduleName string, matchVersion int, reservation common.Match
 			eventData["mario_kart_wii_region"] = group.MKWRegion
 		}
 		logging.Event("group_created", eventData)
+	} else if group.server != sender {
+		logging.Error(moduleName, "RESV_OK rejected: sender is not host of group", aurora.Cyan(group.GroupName))
+		return false
 	}
 
 	// Keep group ID updated
@@ -255,44 +258,62 @@ func ProcessGPStatusUpdate(profileID uint32, senderIP uint64, status string) {
 	}
 
 	if status == "0" || status == "1" || status == "3" || status == "4" {
-		session := sessions[senderIP]
-		if session == nil || session.groupPointer == nil {
+		target := login.session
+		if target == nil && senderIP != 0 {
+			target = sessions[senderIP]
+		}
+		if target == nil || target.login == nil || target.login.ProfileID != profileID || target.groupPointer == nil {
 			return
 		}
 
-		session.removeFromGroup()
+		target.removeFromGroup()
 	}
 }
 
-func checkReservationAllowed(moduleName string, sender, destination *Session, joinType byte) string {
-	common.MaybeUnused(moduleName)
+func sameSessionPublicIP(a, b *Session) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Addr.IP != nil && b.Addr.IP != nil && a.Addr.IP.Equal(b.Addr.IP) {
+		return true
+	}
+	if a.Data != nil && b.Data != nil {
+		if a.Data["publicip"] != "" && a.Data["publicip"] == b.Data["publicip"] {
+			return true
+		}
+		if a.Data["+gppublicip"] != "" && a.Data["+gppublicip"] == b.Data["+gppublicip"] {
+			return true
+		}
+	}
+	return false
+}
 
+func checkReservationAllowed(moduleName string, sender, destination *Session, joinType byte) string {
 	if sender.login == nil || destination.login == nil {
 		return ""
 	}
 
-	if !sender.login.Restricted && !destination.login.Restricted {
-		return "ok"
-	}
-
-	if joinType != 2 && joinType != 3 {
-		return "restricted_join"
-	}
-
-	// TODO: Once OpenHost is implemented, disallow joining public rooms
-
-	if destination.groupPointer == nil {
-		// Destination is not in a group, check their dwc_mtype instead
-		if destination.Data["dwc_mtype"] != "2" && destination.Data["dwc_mtype"] != "3" {
+	if sender.login.Restricted || destination.login.Restricted {
+		if joinType != 2 && joinType != 3 {
 			return "restricted_join"
 		}
 
-		// This is fine
-		return "ok"
+		// TODO: Once OpenHost is implemented, disallow joining public rooms
+
+		if destination.groupPointer == nil {
+			// Destination is not in a group, check their dwc_mtype instead
+			if destination.Data["dwc_mtype"] != "2" && destination.Data["dwc_mtype"] != "3" {
+				return "restricted_join"
+			}
+		} else if destination.groupPointer.MatchType != "private" {
+			return "restricted_join"
+		}
 	}
 
-	if destination.groupPointer.MatchType != "private" {
-		return "restricted_join"
+	sameLAN := sameSessionPublicIP(sender, destination)
+	if !common.NATCompatible(sessionNATClass(sender), sessionNATClass(destination), sameLAN) {
+		logging.Notice(moduleName, "RESERVATION: Refused NAT-incompatible pair:", sessionNATClass(sender), "x", sessionNATClass(destination))
+		return "nat_incompatible"
 	}
 
 	return "ok"
@@ -333,7 +354,67 @@ func CheckGPReservationAllowed(senderIP uint64, senderPid uint32, destPid uint32
 	return checkReservationAllowed(moduleName, from, to, joinType)
 }
 
+func applySessionNATClass(session *Session, natClass string) {
+	if session == nil {
+		return
+	}
+	normalized := common.NormalizeNATClass(natClass)
+	if normalized == common.NATClassUnknown {
+		return
+	}
+	merged := common.MergeNATClass(session.NATClass, normalized)
+	session.NATClass = merged
+	if session.Data != nil {
+		session.Data["+natclass"] = merged
+	}
+	if session.login != nil {
+		session.login.NATClass = common.MergeNATClass(session.login.NATClass, merged)
+	}
+}
+
+func hasHealthyPeer(session *Session) bool {
+	if session == nil || session.Data == nil {
+		return false
+	}
+	for k, v := range session.Data {
+		if strings.HasPrefix(k, "+conn_") && v == "2" {
+			return true
+		}
+	}
+	return false
+}
+
+func ReportNATClass(ip string, natClass string) {
+	normalized := common.NormalizeNATClass(natClass)
+	if normalized == common.NATClassUnknown || ip == "" {
+		return
+	}
+	lookup := makeLookupAddr(ip)
+	mutex.Lock()
+	defer mutex.Unlock()
+	if session := sessions[lookup]; session != nil {
+		applySessionNATClass(session, normalized)
+	}
+}
+
+func IsGroupHost(senderPid uint32, destPid uint32) bool {
+	mutex.Lock()
+	defer mutex.Unlock()
+	fromLogin := logins[senderPid]
+	toLogin := logins[destPid]
+	if fromLogin == nil || toLogin == nil || fromLogin.session == nil || toLogin.session == nil {
+		return false
+	}
+	from := fromLogin.session
+	to := toLogin.session
+	return from.groupPointer != nil && from.groupPointer == to.groupPointer && from.groupPointer.server == from
+}
+
 func ProcessNATNEGReport(result byte, ip1 string, ip2 string) {
+	ProcessNATNEGReportWithNAT(result, ip1, ip2, "", "")
+}
+
+func ProcessNATNEGReportWithNAT(result byte, ip1 string, ip2 string, nat1 string, nat2 string) {
 	moduleName := "QR2:NATNEGReport"
 
 	ip1Lookup := makeLookupAddr(ip1)
@@ -343,12 +424,15 @@ func ProcessNATNEGReport(result byte, ip1 string, ip2 string) {
 	defer mutex.Unlock()
 
 	session1 := sessions[ip1Lookup]
+	session2 := sessions[ip2Lookup]
+	applySessionNATClass(session1, nat1)
+	applySessionNATClass(session2, nat2)
+
 	if session1 == nil {
 		logging.Warn(moduleName, "Received NATNEG report for non-existent IP", aurora.Cyan(ip1))
 		return
 	}
 
-	session2 := sessions[ip2Lookup]
 	if session2 == nil {
 		logging.Warn(moduleName, "Received NATNEG report for non-existent IP", aurora.Cyan(ip2))
 		return
@@ -369,13 +453,32 @@ func ProcessNATNEGReport(result byte, ip1 string, ip2 string) {
 	session2.Data["+conn_"+session1.Data["+joinindex"]] = resultString
 
 	if result != 1 {
-		// Increment +conn_fail
+		// Increment +conn_fail without blindly penalizing a healthy non-strict host/peer
+		// when a strict-NAT joiner fails repeatedly.
 		connFail1, _ := strconv.Atoi(session1.Data["+conn_fail"])
 		connFail2, _ := strconv.Atoi(session2.Data["+conn_fail"])
-		connFail1++
-		connFail2++
-		session1.Data["+conn_fail"] = strconv.Itoa(connFail1)
-		session2.Data["+conn_fail"] = strconv.Itoa(connFail2)
+
+		c1 := sessionNATClass(session1)
+		c2 := sessionNATClass(session2)
+		penalize1, penalize2 := true, true
+		if c1 == common.NATClassStrict && c2 != common.NATClassStrict {
+			penalize2 = false
+		} else if c2 == common.NATClassStrict && c1 != common.NATClassStrict {
+			penalize1 = false
+		} else if session1 == session1.groupPointer.server && hasHealthyPeer(session1) && !hasHealthyPeer(session2) {
+			penalize1 = false
+		} else if session2 == session2.groupPointer.server && hasHealthyPeer(session2) && !hasHealthyPeer(session1) {
+			penalize2 = false
+		}
+
+		if penalize1 {
+			connFail1++
+			session1.Data["+conn_fail"] = strconv.Itoa(connFail1)
+		}
+		if penalize2 {
+			connFail2++
+			session2.Data["+conn_fail"] = strconv.Itoa(connFail2)
+		}
 		logging.Event(
 			"natneg_failed",
 			map[string]any{
@@ -538,64 +641,53 @@ func (g *Group) updateMatchType() {
 
 func ProcessMKWSelectRecord(profileId uint32, key string, value string) {
 	moduleName := "QR2:MKWSelectRecord:" + strconv.FormatUint(uint64(profileId), 10)
+	keyColored := aurora.BrightCyan(key).String()
+
+	var parsed uint64
+	var err error
+	switch key {
+	case "wl:mkw_select_course", "wl:mkw_select_cc":
+		parsed, err = strconv.ParseUint(value, 10, 32)
+		if err != nil {
+			logging.Error(moduleName, "Error decoding", keyColored+":", err.Error())
+			return
+		}
+	default:
+		return
+	}
 
 	mutex.Lock()
+	defer mutex.Unlock()
+
 	login := logins[profileId]
 	if login == nil {
-		mutex.Unlock()
 		logging.Warn(moduleName, "Received SELECT record from non-existent profile ID", aurora.Cyan(profileId))
 		return
 	}
 
 	session := login.session
 	if session == nil {
-		mutex.Unlock()
-		logging.Warn(moduleName, "Received SELECT record  from profile ID", aurora.Cyan(profileId), "but no session exists")
+		logging.Warn(moduleName, "Received SELECT record from profile ID", aurora.Cyan(profileId), "but no session exists")
 		return
 	}
-	mutex.Unlock()
 
 	group := session.groupPointer
-	if group == nil {
+	if group == nil || group.server != session {
+		logging.Warn(moduleName, "Ignored SELECT record from non-host profile ID", aurora.Cyan(profileId))
 		return
 	}
-
-	keyColored := aurora.BrightCyan(key).String()
 
 	switch key {
 	case "wl:mkw_select_course":
-		courseId, err := strconv.ParseUint(value, 10, 32)
-		if err != nil {
-			logging.Error(moduleName, "Error decoding", keyColored+":", err.Error())
-			return
-		}
-
-		logging.Info(moduleName, "Selected course", aurora.BrightCyan(strconv.FormatUint(courseId, 10)))
-
-		mutex.Lock()
-		defer mutex.Unlock()
-
+		logging.Info(moduleName, "Selected course", aurora.BrightCyan(strconv.FormatUint(parsed, 10)))
 		group.MKWRaceNumber++
-		group.MKWCourseID = int(courseId)
+		group.MKWCourseID = int(parsed)
 		group.MKWEngineClassID = -1
-		return
 
 	case "wl:mkw_select_cc":
-		ccId, err := strconv.ParseUint(value, 10, 32)
-		if err != nil {
-			logging.Error(moduleName, "Error decoding", keyColored+":", err.Error())
-			return
-		}
-
-		logging.Info(moduleName, "Selected CC", aurora.BrightCyan(strconv.FormatUint(ccId, 10)))
-
-		mutex.Lock()
-		defer mutex.Unlock()
-
-		group.MKWEngineClassID = int(ccId)
-		return
+		logging.Info(moduleName, "Selected CC", aurora.BrightCyan(strconv.FormatUint(parsed, 10)))
+		group.MKWEngineClassID = int(parsed)
 	}
-
 }
 
 // saveGroups saves the current groups state to disk.

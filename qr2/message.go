@@ -9,7 +9,6 @@ import (
 	"openpak/wfc-common/logging"
 	"os"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/logrusorgru/aurora/v3"
@@ -55,9 +54,11 @@ func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
 		logging.Error(moduleName, "Destination", aurora.Cyan(destSearchID), "has no profile ID")
 		return
 	}
-	mutex.Unlock()
 
 	login := receiver.login
+	receiverGame := receiver.Data["gamename"]
+	mutex.Unlock()
+
 	if login == nil || !login.DeviceAuthenticated {
 		logging.Error(moduleName, "Destination", aurora.Cyan(destSearchID), "is not device authenticated")
 		return
@@ -75,6 +76,26 @@ func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
 
 		natnegID := binary.LittleEndian.Uint32(message[0x6:0xA])
 		moduleName = "QR2/MSG:s" + strconv.FormatUint(uint64(natnegID), 10)
+
+		senderHost := hostOnly(senderIP)
+		mutex.Lock()
+		for _, candidate := range sessions {
+			if candidate == nil || !candidate.Authenticated || candidate.login == nil || !candidate.login.DeviceAuthenticated {
+				continue
+			}
+			if candidate.Data["gamename"] != receiverGame {
+				continue
+			}
+			if candidate.Addr.IP != nil && sameIP(candidate.Addr.IP.String(), senderHost) {
+				sender = candidate
+				break
+			}
+		}
+		mutex.Unlock()
+		if sender == nil {
+			logging.Error(moduleName, "Unauthenticated or mismatched-game sender for NATNEG cookie")
+			return
+		}
 	} else if len(message) >= 4 && (bytes.Equal(message[:4], []byte{0xbb, 0x49, 0xcc, 0x4d}) || bytes.Equal(message[:4], []byte("SBCM"))) {
 		// DWC match command
 		if len(message) < 0x14 || len(message) > 0x94 {
@@ -101,24 +122,25 @@ func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
 
 		mutex.Lock()
 		sender = sessions[(uint64(qr2Port)<<32)|uint64(qr2IP)]
-		mutex.Unlock()
 		if sender == nil || !sender.Authenticated {
+			mutex.Unlock()
 			logging.Error(moduleName, "Session does not exist with QR2 IP and port")
 			return
 		}
 
-		if !sender.setProfileID(moduleName, strconv.FormatUint(uint64(senderProfileID), 10), strings.Split(senderIP, ":")[0]) {
+		if !sender.setProfileID(moduleName, strconv.FormatUint(uint64(senderProfileID), 10), hostOnly(senderIP)) {
+			mutex.Unlock()
 			// Error already logged
 			return
 		}
 
-		login := sender.login
-		if login == nil || !login.DeviceAuthenticated {
+		senderLogin := sender.login
+		if senderLogin == nil || !senderLogin.DeviceAuthenticated {
+			mutex.Unlock()
 			logging.Error(moduleName, "Sender is not device authenticated")
 			return
 		}
 
-		mutex.Lock()
 		if sender.Data["gamename"] != receiver.Data["gamename"] {
 			mutex.Unlock()
 			logging.Error(moduleName, "Sender and receiver are not playing the same game")
@@ -231,7 +253,10 @@ func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
 		return
 	}
 
-	destSessionID, packetCount, destAddr := processClientMessage(moduleName, sender, receiver, message, isNatnegPacket, matchData)
+	destSessionID, packetCount, destAddr, ok := processClientMessage(moduleName, sender, receiver, message, isNatnegPacket, matchData)
+	if !ok {
+		return
+	}
 
 	payload := createResponseHeader(ClientMessageRequest, destSessionID)
 
@@ -242,7 +267,10 @@ func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
 	receiver.messageMutex.Lock()
 	defer receiver.messageMutex.Unlock()
 
-	if receiver.login == nil {
+	mutex.Lock()
+	hasLogin := receiver.login != nil
+	mutex.Unlock()
+	if !hasLogin {
 		return
 	}
 
@@ -278,9 +306,15 @@ func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
 
 			logging.Error(moduleName, "Timed out waiting for ack")
 			// Kick the player
-			if login := receiver.login; login != nil {
-				gpErrorCallback(login.ProfileID, "network_error")
+			mutex.Lock()
+			var kickPID uint32
+			if receiver.login != nil {
+				kickPID = receiver.login.ProfileID
 				receiver.login = nil
+			}
+			mutex.Unlock()
+			if kickPID != 0 {
+				gpErrorCallback(kickPID, "network_error")
 			}
 			return
 
@@ -290,24 +324,23 @@ func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
 	}
 }
 
-func processClientMessage(moduleName string, sender, receiver *Session, message []byte, isNatnegPacket bool, matchData common.MatchCommandData) (destSessionID uint32, packetCount uint32, destAddr net.UDPAddr) {
+func processClientMessage(moduleName string, sender, receiver *Session, message []byte, isNatnegPacket bool, matchData common.MatchCommandData) (destSessionID uint32, packetCount uint32, destAddr net.UDPAddr, ok bool) {
 	mutex.Lock()
 
-	destPid, ok := receiver.Data["dwc_pid"]
-	if !ok || destPid == "" {
+	destPid, hasPid := receiver.Data["dwc_pid"]
+	if !hasPid || destPid == "" {
 		destPid = "<UNKNOWN>"
 	}
 
-	destSessionID = receiver.SessionID
-	packetCount = receiver.PacketCount + 1
-	receiver.PacketCount = packetCount
-	destAddr = receiver.Addr
-
 	if isNatnegPacket {
+		destSessionID = receiver.SessionID
+		packetCount = receiver.PacketCount + 1
+		receiver.PacketCount = packetCount
+		destAddr = receiver.Addr
 		mutex.Unlock()
 		cookie := binary.BigEndian.Uint32(message[0x6:0xA])
 		logging.Notice(moduleName, "Send NN cookie", aurora.Cyan(strconv.FormatUint(uint64(cookie), 16)), "to", aurora.BrightCyan(destPid))
-		return
+		return destSessionID, packetCount, destAddr, true
 	}
 	defer mutex.Unlock()
 
@@ -336,7 +369,7 @@ func processClientMessage(moduleName string, sender, receiver *Session, message 
 					mutex.Lock()
 				}
 			}
-			return
+			return 0, 0, net.UDPAddr{}, false
 		}
 
 		sender.Reservation = matchData
@@ -345,30 +378,45 @@ func processClientMessage(moduleName string, sender, receiver *Session, message 
 	case common.MatchResvOK, common.MatchResvDeny, common.MatchResvWait:
 		if receiver.ReservationID != sender.SearchID || receiver.Reservation.Reservation == nil {
 			logging.Warn(moduleName, "Destination has no reservation with the sender")
-			if receiver.groupPointer == nil || receiver.groupPointer != sender.groupPointer {
-				return
-			}
-			// Allow the message through anyway to avoid a room deadlock
+			return 0, 0, net.UDPAddr{}, false
 		}
 
 		if receiver.Reservation.Version != matchData.Version {
 			logging.Error(moduleName, "Reservation version mismatch")
-			return
+			return 0, 0, net.UDPAddr{}, false
 		}
 
 		if cmd == common.MatchResvOK {
 			if !processResvOK(moduleName, matchData.Version, *receiver.Reservation.Reservation, *matchData.ResvOK, sender, receiver) {
-				return
+				return 0, 0, net.UDPAddr{}, false
 			}
+			receiver.ReservationID = 0
 		} else if receiver.ReservationID == sender.SearchID {
 			receiver.ReservationID = 0
 		}
 
 	case common.MatchTellAddr:
 		processTellAddr(moduleName, sender, receiver)
+
+	case common.MatchServerCloseClient, common.MatchServerConnBlock, common.MatchNewPidAid:
+		if sender.groupPointer == nil || sender.groupPointer != receiver.groupPointer || sender.groupPointer.server != sender {
+			logging.Error(moduleName, "Host-only match command rejected from non-host sender:", aurora.Cyan(common.GetMatchCommandString(cmd)))
+			return 0, 0, net.UDPAddr{}, false
+		}
+
+	case common.MatchSuspendMatch:
+		if matchData.SuspendMatch == nil || sender.login == nil || matchData.SuspendMatch.HostProfileID != sender.login.ProfileID ||
+			sender.groupPointer == nil || sender.groupPointer != receiver.groupPointer || sender.groupPointer.server != sender {
+			logging.Error(moduleName, "SUSPEND_MATCH rejected from unauthorized sender")
+			return 0, 0, net.UDPAddr{}, false
+		}
 	}
 
-	return
+	destSessionID = receiver.SessionID
+	packetCount = receiver.PacketCount + 1
+	receiver.PacketCount = packetCount
+	destAddr = receiver.Addr
+	return destSessionID, packetCount, destAddr, true
 }
 
 func sendClientExploit(moduleName string, sessionCopy Session) {
