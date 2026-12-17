@@ -41,9 +41,43 @@ Set `REWARDS_EMIT_DATABASE_URL` (or `Config.DatabaseURL`) and the client keeps i
 (created on first start; role needs CREATE on the database). `Event` still never blocks: it hands the event to a
 channel and a writer inserts it at once into `emit.outbox(source, event_id, payload, created)`; the sender posts pending
 rows oldest first and deletes them on success (rewards dedupes by event id, so retries are safe). `Close` flushes the
-channel to the database. Rows older than `MaxAge` (default 7 days when DB-backed) are purged. Pool is 2 connections.
+channel to the database. Rows older than `MaxAge` (default 7 days when DB-backed) are purged hourly (and on startup/shutdown), and idle databases are only polled on enqueue (plus a 5-minute safety-net check). Pool is max 2 connections (idle connections close after 2 minutes).
 If the database is unreachable at start the client logs loudly, uses the memory queue and retries the connection.
 Unset: the memory queue, exactly as before. `source` isolates each service's rows in the shared database.
 
-- `rw.LoadState(name) ([]byte, bool)` / `rw.SaveState(name, v)` read and write `emit.emit_state` (no-ops without a DB).
+- `rw.LoadState(name) ([]byte, bool)` / `rw.SaveState(name, v)` read and write `emit.emit_state` (over Postgres when `DatabaseURL` is set, or over HTTP when `StateURL` / `REWARDS_STATE_URL` is set; no-ops otherwise).
 - `rw.PersistSessions(name, sessions)` restores the session clock now and saves it on every tick; call it before `Watch`.
+
+## Centralized spooler (`cmd/emitd`)
+
+Instead of giving every game server its own PostgreSQL connection pool and outbox poller, run one `emitd` container per host (`ghcr.io/openpak/rewards-emit:latest`). `emitd` exposes:
+
+- `POST /internal/v1/events` — wire-compatible with `rewards`; persists rows into `emit.outbox` and wakes one central drainer immediately.
+- `GET /internal/v1/state/{source}/{name}` and `PUT /internal/v1/state/{source}/{name}` — HTTP-backed `emit.emit_state` for session clocks (`REWARDS_STATE_URL`).
+- `GET /healthz` — Postgres readiness, queued row count and oldest pending age.
+
+`emitd` listens on `EMITD_LISTEN_ADDR` (default `:20185`), uses `EMITD_DATABASE_URL` (or `REWARDS_EMIT_DATABASE_URL` / `*_FILE`), forwards to `EMITD_REWARDS_URL` with `EMITD_REWARDS_KEY`, and also wakes on PostgreSQL `LISTEN emit_outbox` for external `EnqueueTx` inserts. Game servers simply point `REWARDS_EVENTS_URL` (and optionally `REWARDS_STATE_URL`) at `emitd` and leave `REWARDS_EMIT_DATABASE_URL` unset.
+
+## Shared wallet
+
+Use one stateless client per title and platform. Enable only the operations the game supports.
+
+```go
+wallet := emit.Wallet{
+    Profile: emit.Profile{Game: "example-racer", Namespace: "switch",
+        Inventory: true, Shop: true, Redeem: true, Currency: "TOKENS"},
+    URL: rewardsURL, Key: eventsKey,
+}
+inv, err := wallet.InventoryFor(ctx, subject, previousETag)
+```
+
+Keep the previous snapshot only for that authenticated subject. On Unchanged, reuse it.
+Otherwise replace it and map Balance to the cosmetic currency. Offers returns prices,
+Buy takes the displayed price and a stable transaction ID, and SetEquipped reports a slot.
+Retry an ambiguous purchase with the same ID. Recheck inventory after checkout.
+Profiles describe protocol support and do not authorize callers.
+
+For transactional event delivery use Client.EnqueueTx with the same PostgreSQL
+database and source as the durable emitter. Return the error to the transaction
+owner so a failed insert rolls back together with the game result. The usual
+queue age limit and event acceptance window still apply. Monitor dropped events.

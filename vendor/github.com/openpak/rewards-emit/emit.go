@@ -72,6 +72,8 @@ type Config struct {
 	HTTP   *http.Client
 	// DatabaseURL (REWARDS_EMIT_DATABASE_URL) makes the queue durable in Postgres (schema "emit").
 	DatabaseURL string
+	// StateURL (REWARDS_STATE_URL) enables HTTP LoadState/SaveState against emitd without a local DB pool.
+	StateURL string
 
 	store store // tests inject a fake
 }
@@ -86,8 +88,9 @@ type Client struct {
 	dropped atomic.Int64
 	sent    atomic.Int64
 
-	smu sync.RWMutex
-	st  store // nil until the database is reachable (or never, without DatabaseURL)
+	smu     sync.RWMutex
+	st      store // nil until the database is reachable (or never, without DatabaseURL)
+	dbDirty atomic.Bool
 }
 
 // FromEnv builds a Client from REWARDS_EVENTS_URL and REWARDS_EVENTS_KEY (or
@@ -100,7 +103,7 @@ func FromEnv(source string) *Client {
 		}
 	}
 	return New(Config{URL: os.Getenv("REWARDS_EVENTS_URL"), Key: key, Source: source,
-		DatabaseURL: os.Getenv("REWARDS_EMIT_DATABASE_URL")})
+		DatabaseURL: os.Getenv("REWARDS_EMIT_DATABASE_URL"), StateURL: os.Getenv("REWARDS_STATE_URL")})
 }
 
 // New starts the background sender. With no URL or Key the client is disabled.
@@ -132,6 +135,7 @@ func New(cfg Config) *Client {
 	c.cfg.URL = strings.TrimRight(c.cfg.URL, "/")
 	c.q = make(chan wireEvent, c.cfg.QueueSize)
 	c.st = cfg.store
+	c.dbDirty.Store(true)
 	if c.st == nil && cfg.DatabaseURL != "" {
 		c.connect()
 	}
@@ -156,6 +160,16 @@ func (c *Client) Event(e Event) {
 	if !c.Enabled() || e.ID == "" || e.Metric == "" {
 		return
 	}
+	w := c.wire(e)
+	defer func() { _ = recover() }() // a send on a channel closed by a racing Close
+	select {
+	case c.q <- w:
+	default:
+		c.dropped.Add(1)
+	}
+}
+
+func (c *Client) wire(e Event) wireEvent {
 	if e.At.IsZero() {
 		e.At = time.Now()
 	}
@@ -164,12 +178,7 @@ func (c *Client) Event(e Event) {
 	if w.Delta == 0 && len(e.Keys) == 0 && len(e.KeyPlayers) == 0 {
 		w.Delta = 1
 	}
-	defer func() { _ = recover() }() // a send on a channel closed by a racing Close
-	select {
-	case c.q <- w:
-	default:
-		c.dropped.Add(1)
-	}
+	return w
 }
 
 // Close stops accepting events and tries to deliver what is queued until ctx ends.
@@ -207,6 +216,7 @@ func (c *Client) connect() {
 	c.smu.Lock()
 	c.st = st
 	c.smu.Unlock()
+	c.dbDirty.Store(true)
 	log.Printf("rewards-emit: durable queue in Postgres (schema emit, source %s)", c.cfg.Source)
 }
 
@@ -230,54 +240,67 @@ func (c *Client) persist(w wireEvent) bool {
 		log.Printf("rewards-emit: database write failed (%v); holding in memory", err)
 		return false
 	}
+	c.dbDirty.Store(true)
 	return true
 }
 
-// LoadState reads a durable value kept for this source. It reports false without a database.
+// LoadState reads a durable value kept for this source. Uses Postgres when configured,
+// otherwise HTTP StateURL (emitd) when configured, otherwise reports false.
 func (c *Client) LoadState(name string) ([]byte, bool) {
 	if c == nil {
 		return nil, false
 	}
-	st := c.store()
-	if st == nil {
-		return nil, false
+	if st := c.store(); st != nil {
+		ctx, cancel := dbctx()
+		defer cancel()
+		v, ok, err := st.loadState(ctx, c.cfg.Source, name)
+		if err != nil {
+			log.Printf("rewards-emit: load state %q: %v", name, err)
+			return nil, false
+		}
+		return v, ok
 	}
-	ctx, cancel := dbctx()
-	defer cancel()
-	v, ok, err := st.loadState(ctx, c.cfg.Source, name)
-	if err != nil {
-		log.Printf("rewards-emit: load state %q: %v", name, err)
-		return nil, false
+	if c.cfg.StateURL != "" && c.cfg.Key != "" && c.cfg.Source != "" {
+		ctx, cancel := dbctx()
+		defer cancel()
+		return c.httpLoadState(ctx, name)
 	}
-	return v, ok
+	return nil, false
 }
 
-// SaveState stores a durable value for this source. It does nothing without a database.
+// SaveState stores a durable value for this source. Uses Postgres when configured,
+// otherwise HTTP StateURL (emitd) when configured, otherwise does nothing.
 func (c *Client) SaveState(name string, v []byte) {
 	if c == nil {
 		return
 	}
-	st := c.store()
-	if st == nil {
+	if st := c.store(); st != nil {
+		ctx, cancel := dbctx()
+		defer cancel()
+		if err := st.saveState(ctx, c.cfg.Source, name, v); err != nil {
+			log.Printf("rewards-emit: save state %q: %v", name, err)
+		}
 		return
 	}
-	ctx, cancel := dbctx()
-	defer cancel()
-	if err := st.saveState(ctx, c.cfg.Source, name, v); err != nil {
-		log.Printf("rewards-emit: save state %q: %v", name, err)
+	if c.cfg.StateURL != "" && c.cfg.Key != "" && c.cfg.Source != "" {
+		ctx, cancel := dbctx()
+		defer cancel()
+		c.httpSaveState(ctx, name, v)
 	}
 }
 
 // deliverDB sends pending rows oldest first until none are left, a batch fails, or (when final) once.
 // It reports whether the database queue is drained or delivery should back off.
-func (c *Client) deliverDB(st store) bool {
-	ctx, cancel := dbctx()
-	if n, err := st.purge(ctx, c.cfg.Source, time.Now().Add(-c.cfg.MaxAge)); err != nil {
-		log.Printf("rewards-emit: purge: %v", err)
-	} else if n > 0 {
-		c.dropped.Add(n)
+func (c *Client) deliverDB(st store, doPurge bool) bool {
+	if doPurge {
+		ctx, cancel := dbctx()
+		if n, err := st.purge(ctx, c.cfg.Source, time.Now().Add(-c.cfg.MaxAge)); err != nil {
+			log.Printf("rewards-emit: purge: %v", err)
+		} else if n > 0 {
+			c.dropped.Add(n)
+		}
+		cancel()
 	}
-	cancel()
 	for {
 		ctx, cancel := dbctx()
 		rows, err := st.pending(ctx, c.cfg.Source, c.cfg.Batch)
@@ -320,6 +343,12 @@ func (c *Client) run() {
 	backoff := time.Duration(0)
 	var next time.Time
 	lastConn := time.Now()
+	var lastPurge time.Time
+	var lastPoll time.Time
+	const (
+		idlePollInterval  = 5 * time.Minute
+		idlePurgeInterval = time.Hour
+	)
 	// drainMem moves memory-held events into the database once it is there.
 	drainMem := func() {
 		if c.store() == nil {
@@ -336,12 +365,23 @@ func (c *Client) run() {
 		}
 		drainMem()
 		if st := c.store(); st != nil {
-			if final || !time.Now().Before(next) {
-				if c.deliverDB(st) {
+			now := time.Now()
+			needPoll := final || c.dbDirty.Load() || now.Sub(lastPoll) >= idlePollInterval
+			if needPoll && (final || !now.Before(next)) {
+				needPurge := lastPurge.IsZero() || now.Sub(lastPurge) >= idlePurgeInterval
+				c.dbDirty.Store(false)
+				if c.deliverDB(st, needPurge) {
 					backoff = 0
-				} else if !final {
-					backoff = min(max(backoff*2, time.Second), time.Minute)
-					next = time.Now().Add(backoff)
+					lastPoll = now
+					if needPurge {
+						lastPurge = now
+					}
+				} else {
+					c.dbDirty.Store(true)
+					if !final {
+						backoff = min(max(backoff*2, time.Second), time.Minute)
+						next = now.Add(backoff)
+					}
 				}
 			}
 			if len(buf) == 0 {
